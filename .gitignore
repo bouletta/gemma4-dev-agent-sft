@@ -1,0 +1,50 @@
+# secrets / credentials — never commit
+credentials.json
+*.key
+*.pem
+.env
+.env.*
+
+# model weights, tokenizers, quantized bases
+*.safetensors
+*.bin
+*.pt
+*.npz
+tokenizer.json
+model_31b*/
+*_bf16/
+adapters/
+output_*/
+checkpoint-*/
+
+# host-provided / large data (not ours to redistribute)
+snapshots/
+*.tgz
+*.tar.gz
+graphs/
+embeddings/
+kept_traces/
+clean/
+sft_export/
+sft_export_dry/
+*.jsonl
+
+# generated manifests / artifacts
+audit_manifest*.json
+audit_summary*.json
+render_manifest*.json
+stageb_selection.json
+export_manifest.json
+freeze_manifest*.json
+render_fixtures.json
+b2_decisions*.json
+clean_report.json
+MANIFEST.json
+*.log
+
+# python
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.venv/
+venv/
