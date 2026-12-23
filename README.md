@@ -1,80 +1,61 @@
-# Gemma 4 Developer Agent — Graph-Only Code-Repair Agent via STaR Distillation + LoRA
+# Gemma 4 · Fine-tuning a code repair agent
 
-My solo entry for the **Google Gemma 4 Developer Agent** competition (Kaggle, 2026): an autonomous
-agent that **repairs software repositories** (SWE-bench-style) using **Gemma 4 31B**, taught to do so
-by **self-distillation** of the base model and fine-tuned with a **LoRA adapter** on the quantized
-(w4a16 QAT) weights.
+I built a training pipeline for a Gemma 4 31B agent that navigates repositories through a code graph and semantic search. The central problem is deciding **which tokens a repair agent should learn to generate**. A useful trace contains tool outputs, unsuccessful calls and corrections alongside the steps that resolved the task.
 
-The agent reads source code **only through a code graph + embeddings** (a deliberately hard
-"graph-bounce" retrieval) rather than a `read_file` tool — so the model must learn to navigate a
-repository the way the competition's retrieval environment exposes it.
+This was my solo project for the Google Gemma 4 Developer Agent competition on Kaggle. The public repository includes the agent configuration, trace selection, loss masking and two adapter training paths. Competition tasks, trace exports and weights remain external. The public check below demonstrates training mechanics. There is no published repair-rate comparison.
 
-> This repository is the **engineering pipeline** (data generation → curation → faithful rendering &
-> loss-masking → training). The competition's task data, model weights/tokenizer, and the collected
-> trajectories are **not** included (proprietary / large / host-provided — see *Data & weights*).
+[Agent policy](agent/prompts/system.md) · [Mask construction](pipeline/render_mask.py) · [CPU regression check](training/check_selective_loss.py) · [GPU runbook](training/QLORA_DDP_RUNBOOK.md)
 
-## Approach (STaR self-distillation → LoRA SFT)
+## A concrete training example
 
-1. **Type-2 collection** — rejection-sample the base 31B teacher N× per task with the graph-only
-   8-tool agent; keep **only the trajectories that actually resolved the task** as SFT targets.
-2. **Curation** — audit every trace for faithfulness / integrity / language; enforce **graph-only
-   provenance** (exclude shell-read-source trajectories); strategy-aware **deduplication** and a
-   per-task cap; a **31B LLM-judge** reviews reasoning quality/language (kept in-family for licensing).
-3. **Render + loss mask** — render each trajectory into the **pinned Gemma chat template** and build
-   a **sub-turn loss mask** that supervises *selected* reasoning + tool-calls and masks the prompt,
-   tool declarations, observations and nudges. Verified by assertions and by **token-array parity
-   against the live vLLM server's tokenization**.
-4. **Export** — tokenized `input_ids` + `labels` (`-100` on masked positions), **fail-closed**, with a
-   hashed freeze manifest.
-5. **Train** — LoRA on the 31B QAT base. Two strategies: **bf16 pipeline** across 2×A100-80GB, and
-   **QLoRA (nf4) + DDP** (one model copy per GPU, data-parallel).
+Consider this simplified repair trace. The model needs to see the tool result to choose an edit, but predicting the result would train it to imitate the tool.
 
-## Engineering highlights
+| Span | Kept in context | Direct loss | Reason |
+|:--|:--:|:--:|:--|
+| User describes a failing test | Yes | No | Input to the agent |
+| Agent queries the code graph | Yes | Yes | Valid action |
+| Tool returns a function definition | Yes | No | Observation from the environment |
+| Agent submits a malformed edit | Yes | No | The next step needs the failure context |
+| Agent corrects the edit | Yes | Yes | Valid recovery action |
 
-- **LoRA on a 31B quantized model across 2×80 GB.** The base is compressed-tensors **w4a16 (QAT)**;
-  PEFT can't attach to packed weights, so the base is dequantized to bf16 (sharded) or re-quantized to
-  nf4 (QLoRA) depending on the strategy.
-- **Memory-efficient loss.** The 262,144-token vocabulary makes a full `[1, L, V]` logits tensor
-  ~27 GB (fp32) for a 26k-token sequence — an instant OOM. The custom loss computes `lm_head` **only on
-  the supervised positions** (`logits_to_keep` / direct decoder call), so full logits never
-  materialize. Handles cross-shard device placement under pipeline parallelism.
-- **Faithful, verified masking.** The mask combines speaker/tool provenance **and** per-span curation
-  decisions (invalid tool-calls masked but kept in context; template-corruption quarantined; language
-  review per span) — not "supervise everything in the turn". Assertions guarantee **zero loss on any
-  observation token**, and the render is reconciled against the served tokenizer to ±1 token.
-- **Serving-faithful rendering.** The render reconstructs the exact framework request (system prompt +
-  identity + tool declarations) and is diffed token-for-token against the live vLLM `/tokenize`.
+The [renderer](pipeline/render_mask.py) aligns spans to tokens in the Gemma chat template. The [exporter](pipeline/export_sft.py) writes token IDs and labels, using `-100` for ignored positions. A label at index `t + 1` trains the prediction from hidden state `t`.
 
-## Repository layout
+## Check the training loss on CPU
 
-```
-agent/        agent config + the system prompt (graph-only, English-only policy) + eval config
-collection/   reject_sample_local.py  — Type-2 rejection sampling (pod serves vLLM, local grades in Docker)
-pipeline/     audit_traces_v2.py      — per-trace faithfulness / integrity / language audit
-              selection_stageb.py     — source-reveal review + strategy-aware dedup + per-task cap
-              b2_language_judge.py     — 31B LLM-judge reasoning/language review (no-hindsight protocol)
-              render_mask.py          — Gemma chat-template render + sub-turn loss mask + assertions
-              export_sft.py           — tokenized input_ids/labels export (fail-closed)
-              freeze_manifest.py      — SHA256 freeze inventory
-              clean_traces.py         — (early language cleaner; superseded by the B2 mask-based review)
-training/     train_lora_sft.py       — bf16 LoRA (pipeline parallel), memory-efficient loss
-              make_bf16_base.py       — one-time dequant of the w4a16 base for QLoRA
-              train_lora_qlora_ddp.py — QLoRA (nf4) + DDP across GPUs
-              QLORA_DDP_RUNBOOK.md    — run instructions
+At 26,000 tokens and a vocabulary of 262,144, a full FP32 output tensor would occupy **27.3 GB** before gradients. If only 10% of next-token labels are supervised, projecting those positions alone would use about **2.7 GB** for that tensor. This is a shape calculation. Total memory also includes weights, activations and optimizer state.
+
+Run the five checks from the repository root with Python and PyTorch. No model download, GPU, credentials or competition data are needed after installing PyTorch.
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+python training/check_selective_loss.py
 ```
 
-## Data & weights (not included)
+The [check](training/check_selective_loss.py) calls both trainers' actual loss methods on a tiny causal model with tied embeddings. For the first valid target, final target, sparse labels and dense labels, it compares the scalar loss and every parameter gradient against full shifted cross-entropy. A hook counts the projected positions. In the sparse case, the output layer receives **3 of 8** hidden states.
 
-Not committed, on purpose: the competition's **task snapshots, golden patches, code graphs/embeddings**
-(host-provided), the **Gemma 4 weights and tokenizer**, and the **collected trajectories / exports**
-(large, derived from host data). The scripts assume the original workspace layout; this repo documents
-and implements the method, it is not a one-command reproduction.
+This isolates the shift and indexing logic. Testing Gemma's own output transformations, quantization and distributed gradient synchronization requires the target model environment.
 
-## Stack
+## From repair attempts to adapter weights
 
-PyTorch · Hugging Face Transformers / PEFT · bitsandbytes · vLLM · LoRA / QLoRA ·
-compressed-tensors (w4a16 QAT) · Docker · multi-GPU (pipeline & DDP) · tool-calling agents.
+| Stage | Implementation | Engineering choice |
+|:--|:--|:--|
+| Collect | [Agent tools](agent/agent.yaml) and [rejection sampling](collection/reject_sample_local.py) | Sample multiple repairs from the base model and keep resolved trajectories after local Docker grading. |
+| Curate | [Trace audit](pipeline/audit_traces_v2.py) and [selection](pipeline/selection_stageb.py) | Check retrieval provenance, exclude direct shell reads, deduplicate strategies and cap examples per task. |
+| Supervise | [Language review](pipeline/b2_language_judge.py) and [rendering](pipeline/render_mask.py) | Mask rejected spans while preserving the history that led to a correction. |
+| Freeze | [Export](pipeline/export_sft.py) and [manifest](pipeline/freeze_manifest.py) | Require review inputs for the training export and record the artifact hashes. |
+| Fit | [Shared next-token selection](training/supervision.py) | Keep one trace per device and project only supervised positions. |
 
-## License
+### Two training paths
 
-MIT — see [LICENSE](LICENSE).
+- [BF16 LoRA](training/train_lora_sft.py) spreads the dequantized base across devices in one process. It selects decoder states before transferring them to the tied output head. Calling the head directly requires checking for any model-specific transformations in the full forward path.
+- [NF4 QLoRA with DDP](training/train_lora_qlora_ddp.py) keeps a model replica on each GPU. It passes selected positions through `logits_to_keep` on the wrapped model. The extra quantization step can change behavior relative to the original W4A16 serving base.
+
+## What would establish a repair improvement?
+
+Hold out entire tasks before collecting trajectories. Give the base model and adapter the same repository snapshots, prompts, graph tools and time budget. Compare paired task resolutions, invalid calls, tool calls per attempt and elapsed time. Inspect regressions separately. Selecting successful traces can overrepresent easier tasks, so training loss alone cannot establish better repairs.
+
+The [runbook](training/QLORA_DDP_RUNBOOK.md) lists the missing prerequisites and the commands for a populated workspace. The collection and curation scripts depend on the competition harness and local fixtures.
+
+[MIT license for the code](LICENSE)
